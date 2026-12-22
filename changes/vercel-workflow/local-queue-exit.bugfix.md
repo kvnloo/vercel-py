@@ -1,0 +1,1 @@
+Stop the local world's embedded queue from printing `RuntimeError: Attempted to exit cancel scope in a different task` when `asyncio.run()` returns without `aclose()`, and let a different task than the one that opened the world close it.

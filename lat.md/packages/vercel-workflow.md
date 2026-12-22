@@ -47,6 +47,16 @@ A World is the storage and queueing backend for runs, chosen once per process.
 - [[src/vercel-workflow/vercel/workflow/_internal/worlds/vercel.py#VercelWorld]] talks to the hosted Workflow service and sends through [[vercel-queue]].
 - [[src/vercel-workflow/vercel/workflow/_internal/worlds/local.py#LocalWorld]] writes JSON files that the `workflow` CLI can inspect, and delivers through the embedded queue from [[vercel-queue#Local emulation]]. Event and step files live one directory per run (`events/<runId>/`, `steps/<runId>/`), matching `@workflow/world-local`. On startup [[src/vercel-workflow/vercel/workflow/_internal/worlds/local.py#_wipe_flat_layout]] deletes a data directory holding only the old flat layout and raises [[src/vercel-workflow/vercel/workflow/_internal/worlds/local.py#DataDirLayoutError]] for mixed or unknown contents.
 
+### Local embedded queue lifecycle
+
+The local world runs its embedded queue on a thread of its own, so opening and closing it never depends on which task does so.
+
+The embedded service keeps an AnyIO task group open while it is in use, and a task group must be exited by the task that entered it. [[src/vercel-workflow/vercel/workflow/_internal/worlds/local.py#_EmbeddedQueueHost]] therefore enters and exits [[vercel-queue#Local emulation]] inside one task on a daemon thread, started by [[src/vercel-workflow/vercel/workflow/_internal/worlds/local.py#LocalWorld#_get_queue_client]] on first use. Any task may call [[src/vercel-workflow/vercel/workflow/_internal/worlds/local.py#LocalWorld#aclose]], and a world that is never closed does not raise when the interpreter or `asyncio.run()` shuts down.
+
+[[src/vercel-workflow/vercel/workflow/_internal/worlds/local.py#LocalWorld#_with_queue_client]] runs every send and delivery on that thread's loop, since the embedded server's state is not locked. Handlers therefore run on the queue thread rather than on the caller's event loop, under asyncio or trio alike.
+
+[[src/vercel-workflow/tests/unit/test_workflow_local_queue_lifecycle.py#test_exiting_asyncio_run_without_aclose_is_silent]] checks a clean exit with empty stderr, [[src/vercel-workflow/tests/unit/test_workflow_local_queue_lifecycle.py#test_a_world_opened_in_one_task_closes_in_another]] covers cross-task close, [[src/vercel-workflow/tests/unit/test_workflow_local_queue_lifecycle.py#test_deliveries_run_on_the_queue_loop]] covers delivery, and [[src/vercel-workflow/tests/unit/test_workflow_local_queue_lifecycle.py#test_the_embedded_queue_works_under_trio]] covers trio.
+
 ### Local HTTP queue authentication
 
 Local HTTP queue deliveries require a shared key before the adapter reads their body or dispatches a callback.

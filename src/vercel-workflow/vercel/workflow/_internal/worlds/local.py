@@ -15,14 +15,18 @@ import sys
 import tempfile
 import threading
 import traceback
-from collections.abc import AsyncGenerator, AsyncIterator, Sequence
-from contextlib import AbstractAsyncContextManager
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Sequence
 from datetime import UTC, datetime
+from functools import partial
 from typing import Any, TypeVar, cast
 from uuid import uuid4
 
+import anyio
+import anyio.from_thread
+import anyio.to_thread
 import httpx2 as httpx
 import pydantic
+from anyio.lowlevel import EventLoopToken, current_token
 
 import vercel.queue as vqs
 import vercel.queue.embedded as vqs_embedded
@@ -36,6 +40,7 @@ MAX_DELAY_SECONDS = float(
 QUEUE_AUTH_HEADER = "x-workflow-auth"
 QUEUE_AUTH_KEY_FILE = "queue-auth-key"
 T = TypeVar("T", bound=w.BaseModel)
+R = TypeVar("R")
 
 
 def is_run_terminal(status: str) -> bool:
@@ -474,22 +479,108 @@ def _wipe_flat_layout(data_dir: pathlib.Path) -> None:
     _remove_tree(data_dir)
 
 
+class _EmbeddedQueueHost:
+    """Runs the embedded queue service on a thread and event loop of its own.
+
+    `embedded_queue_service` keeps a task group open across its ``yield``, and a
+    task group has to be exited by the task that entered it. A world is opened
+    lazily by whichever task sends first and closed by whichever task calls
+    `aclose()`, or by nobody, so no caller task can own that scope: closing from
+    another task raises, and so does the interpreter closing the abandoned
+    generator at loop shutdown. This thread enters and exits the service in one
+    task, so none of those paths matter. It is a daemon thread because a world
+    that is never closed must not keep the process alive.
+    """
+
+    def __init__(self) -> None:
+        self.service: Any | None = None
+        self.client: vqs.QueueClient | None = None
+        self._lock = threading.Lock()
+        self._thread: threading.Thread | None = None
+        self._token: EventLoopToken | None = None
+        self._stop: anyio.Event | None = None
+        self._error: BaseException | None = None
+
+    def ensure_started(self) -> None:
+        """Start the service and wait until it is accepting messages."""
+        with self._lock:
+            if self._thread is not None:
+                return
+            self._error = None
+            ready = threading.Event()
+            thread = threading.Thread(
+                target=self._thread_main,
+                args=(ready,),
+                name="vercel-workflow-local-queue",
+                daemon=True,
+            )
+            thread.start()
+            ready.wait()
+            if self._error is not None:
+                raise self._error
+            self._thread = thread
+
+    def _thread_main(self, ready: threading.Event) -> None:
+        try:
+            anyio.run(self._serve, ready)
+        except BaseException as error:
+            self._error = error
+        finally:
+            ready.set()
+
+    async def _serve(self, ready: threading.Event) -> None:
+        async with vqs_embedded.embedded_queue_service() as service:
+            self.service = service
+            self.client = service.get_async_client()
+            self._token = current_token()
+            self._stop = anyio.Event()
+            ready.set()
+            await self._stop.wait()
+
+    async def run(self, use: Callable[[vqs.QueueClient], Awaitable[R]]) -> R:
+        """Run `use(client)` on the service's own loop.
+
+        The embedded server's state is not locked, so every send and delivery
+        runs on the loop that owns it rather than on whichever loop the caller
+        happens to be using.
+        """
+        client = self.client
+        assert client is not None
+        if threading.current_thread() is self._thread:
+            return await use(client)
+        return await anyio.to_thread.run_sync(
+            partial(anyio.from_thread.run, use, client, token=self._token)
+        )
+
+    def stop(self) -> None:
+        """Close the service and wait for its thread to finish."""
+        with self._lock:
+            thread, self._thread = self._thread, None
+        if thread is None:
+            return
+        if threading.current_thread() is thread:
+            if self._stop is not None:
+                self._stop.set()
+            return
+        if self._stop is not None and thread.is_alive():
+            with contextlib.suppress(anyio.RunFinishedError):
+                anyio.from_thread.run_sync(self._stop.set, token=self._token)
+        thread.join()
+
+
 class LocalWorld(w.World):
     def __init__(self) -> None:
         self.monotonic_ulid = monotonic_factory()
         self.data_dir = pathlib.Path(os.getenv("WORKFLOW_LOCAL_DATA_DIR", ".workflow-data"))
-        self._embedded_queue_service_cm: AbstractAsyncContextManager[Any] | None
-        self._embedded_queue_service: Any | None
+        self._embedded_queue_lock = threading.Lock()
+        self._embedded_queue_host: _EmbeddedQueueHost | None = None
+        self._embedded_queue_service: Any | None = None
         self._queue_client: vqs.QueueClient | None
         if os.getenv("VERCEL_QUEUE_BASE_URL"):
             self._queue_mode = "external"
-            self._embedded_queue_service_cm = None
-            self._embedded_queue_service = None
             self._queue_client = vqs.QueueClient(region="iad1", deployment=vqs.ALL_DEPLOYMENTS)
         else:
             self._queue_mode = "embedded"
-            self._embedded_queue_service_cm = vqs_embedded.embedded_queue_service()
-            self._embedded_queue_service = None
             self._queue_client = None
         self._queue_callbacks: list[Any] = []
         # Per-run mutex serializing events_create, which does some
@@ -689,19 +780,32 @@ class LocalWorld(w.World):
         if self._queue_client is not None:
             return self._queue_client
 
-        service_cm = cast(
-            "AbstractAsyncContextManager[Any]",
-            self._embedded_queue_service_cm,
-        )
-        self._embedded_queue_service = await service_cm.__aenter__()
-        self._queue_client = self._embedded_queue_service.get_async_client()
-        return self._queue_client
+        with self._embedded_queue_lock:
+            host = self._embedded_queue_host
+            if host is None:
+                host = self._embedded_queue_host = _EmbeddedQueueHost()
+        await anyio.to_thread.run_sync(host.ensure_started)
+        with self._embedded_queue_lock:
+            if self._embedded_queue_host is host:
+                self._embedded_queue_service = host.service
+                self._queue_client = host.client
+        return cast("vqs.QueueClient", host.client)
+
+    async def _with_queue_client(self, use: Callable[[vqs.QueueClient], Awaitable[R]]) -> R:
+        client = await self._get_queue_client()
+        host = self._embedded_queue_host
+        if host is None or client is not host.client:
+            return await use(client)
+        return await host.run(use)
 
     async def aclose(self) -> None:
-        if self._embedded_queue_service_cm is not None and self._embedded_queue_service is not None:
-            await self._embedded_queue_service_cm.__aexit__(None, None, None)
+        with self._embedded_queue_lock:
+            host, self._embedded_queue_host = self._embedded_queue_host, None
+            if host is None:
+                return
             self._embedded_queue_service = None
             self._queue_client = None
+        await anyio.to_thread.run_sync(host.stop)
 
     async def queue(
         self,
@@ -726,12 +830,13 @@ class LocalWorld(w.World):
             "queueName": queue_name,
             "deploymentId": "<local>",
         }
-        client = await self._get_queue_client()
-        message_id = await client.send(
-            w.get_physical_topic(queue_name),
-            payload,
-            idempotency_key=idempotency_key,
-            delay=max(1, math.ceil(delay_seconds)) if delay_seconds is not None else None,
+        message_id = await self._with_queue_client(
+            lambda client: client.send(
+                w.get_physical_topic(queue_name),
+                payload,
+                idempotency_key=idempotency_key,
+                delay=max(1, math.ceil(delay_seconds)) if delay_seconds is not None else None,
+            )
         )
         return message_id or "msg_deferred"
 
@@ -823,8 +928,9 @@ class LocalWorld(w.World):
             )
 
             try:
-                client = await self._get_queue_client()
-                await client.accept_and_handle(body, headers)
+                await self._with_queue_client(
+                    lambda client: client.accept_and_handle(body, headers)
+                )
                 return w.HTTPResponse.json({"ok": True})
             except Exception as error:
                 return w.HTTPResponse.json({"error": str(error)}, status=500)
